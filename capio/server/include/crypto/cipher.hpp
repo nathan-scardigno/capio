@@ -1,61 +1,38 @@
-#ifndef CAPIO_CIPHER_HPP
-#define CAPIO_CIPHER_HPP
+#ifndef CAPIO_CRYPTO_CIPHER_HPP
+#define CAPIO_CRYPTO_CIPHER_HPP
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <vector>
 
-inline constexpr std::size_t CRYPTO_MASTER_KEY_SIZE = 32;
-inline constexpr std::size_t CRYPTO_FILE_ID_SIZE = 16;
-inline constexpr std::size_t CRYPTO_MAX_KEY_SIZE = 32;
+#include <openssl/types.h>
 
-using CryptoFileId = std::array<std::uint8_t, CRYPTO_FILE_ID_SIZE>;
-using CryptoBytes = std::vector<std::uint8_t>;
+#include "crypto/types.hpp"
 
-enum class CryptoAlgorithm : std::uint16_t {
-    AES_256_GCM = 1,
-};
-
-struct CryptoAlgorithmInfo {
-    CryptoAlgorithm id;
-    std::string_view name;
-    std::string_view openssl_name;
-    std::size_t key_size;
-    std::size_t nonce_size;
-    std::size_t tag_size;
-};
-
-class CryptoError : public std::runtime_error {
+class CryptoCipher {
 public:
-    using std::runtime_error::runtime_error;
+    CryptoCipher(const CryptoAlgorithmInfo &info, const CryptoBytes &key,
+                 const CryptoFileId &file_id);
+    ~CryptoCipher();
+
+    CryptoCipher(const CryptoCipher &)            = delete;
+    CryptoCipher &operator=(const CryptoCipher &) = delete;
+
+    const CryptoAlgorithmInfo &info() const { return _info; }
+    std::size_t overhead() const { return _info.nonce_size + _info.tag_size; }
+
+    void encryptBlock(std::uint64_t index, const std::uint8_t *in, std::size_t len,
+                      std::uint8_t *out);
+    void decryptBlock(std::uint64_t index, const std::uint8_t *in, std::size_t len,
+                      std::uint8_t *out);
+
+private:
+    void _start(bool encrypt, const std::uint8_t *nonce, std::uint64_t index);
+
+    const CryptoAlgorithmInfo &_info;
+    CryptoBytes _key;
+    CryptoFileId _file_id;
+    EVP_CIPHER *_cipher  = nullptr;
+    EVP_CIPHER_CTX *_ctx = nullptr;
 };
 
-class CryptoIntegrityError : public CryptoError {
-public:
-    using CryptoError::CryptoError;
-};
-
-class CryptoUnsupportedAlgorithm : public CryptoError {
-public:
-    using CryptoError::CryptoError;
-};
-
-const CryptoAlgorithmInfo &cryptoAlgorithmInfo(CryptoAlgorithm id);
-const CryptoAlgorithmInfo &cryptoAlgorithmInfo(std::string_view name);
-
-inline constexpr std::uint32_t CRYPTO_MIN_BLOCK_SIZE = 512;
-inline constexpr std::uint32_t CRYPTO_MAX_BLOCK_SIZE = 64U * 1024 * 1024;
-inline constexpr std::uint32_t CRYPTO_DEFAULT_BLOCK_SIZE = 4096;
-
-struct CryptoConfig {
-    std::string algorithm = "AES-256-GCM";
-    std::uint32_t block_size = CRYPTO_DEFAULT_BLOCK_SIZE;
-};
-
-inline CryptoConfig cryptoDefaultConfig() { return {}; }
-
-#endif // CAPIO_CIPHER_HPP
+#endif
