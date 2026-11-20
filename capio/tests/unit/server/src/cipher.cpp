@@ -1,5 +1,3 @@
-#ifdef CAPIO_ENCRYPTION
-
 #include "crypto/cipher.hpp"
 
 #include <gtest/gtest.h>
@@ -27,5 +25,3 @@ TEST(CryptoCipherTest, UnknownAlgorithmThrows) {
     EXPECT_THROW(cryptoAlgorithmInfo("ROT13"), CryptoUnsupportedAlgorithm);
     EXPECT_THROW(cryptoAlgorithmInfo(static_cast<CryptoAlgorithm>(0)), CryptoUnsupportedAlgorithm);
 }
-
-#endif
