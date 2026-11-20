@@ -50,7 +50,7 @@ else ()
     message(STATUS "MPI backends disabled (MPI CXX not found)")
 endif ()
 find_package(Threads REQUIRED)
-
+find_package(OpenSSL 3.0 REQUIRED) # libcrypto for permanent file encryption
 #####################################
 # Definitions
 #####################################
