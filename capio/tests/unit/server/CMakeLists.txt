@@ -54,6 +54,9 @@ calf_set_default_log_dir(${TARGET_NAME} "./capio_logs")
 # Link libraries
 #####################################
 target_link_libraries(${TARGET_NAME} PRIVATE GTest::gtest_main rt ${CAPIO_CL_TARGET} ${CAPIO_YAML_CPP_TARGET})
+
+target_link_libraries(${TARGET_NAME} PRIVATE OpenSSL::Crypto)
+
 if (MPI_CXX_FOUND)
     target_compile_definitions(${TARGET_NAME} PRIVATE CAPIO_HAS_MPI)
     target_link_libraries(${TARGET_NAME} PRIVATE MPI::MPI_CXX)
