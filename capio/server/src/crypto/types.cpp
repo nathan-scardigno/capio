@@ -3,7 +3,7 @@
 #include <string>
 
 static constexpr CryptoAlgorithmInfo CRYPTO_ALGORITHMS[] = {
-    {CryptoAlgorithm::AES_256_GCM, "AES-256-GCM", "AES-256-GCM", 32, 12, 16},
+    {CryptoAlgorithm::AES_256_GCM, "AES-256-GCM", 32, 12, 16},
 };
 
 const CryptoAlgorithmInfo &cryptoAlgorithmInfo(const CryptoAlgorithm id) {

@@ -10,7 +10,7 @@
 
 class CryptoCipher {
 public:
-    CryptoCipher(const CryptoAlgorithmInfo &info, const CryptoBytes &key,
+    CryptoCipher(const CryptoAlgorithmInfo &info, const CryptoMasterKey &master,
                  const CryptoFileId &file_id);
     ~CryptoCipher();
 
@@ -25,8 +25,16 @@ public:
     void decryptBlock(std::uint64_t index, const std::uint8_t *in, std::size_t len,
                       std::uint8_t *out);
 
+    void authenticate(const std::uint8_t *data, std::size_t len, std::uint8_t *out);
+    void verify(const std::uint8_t *data, std::size_t len, const std::uint8_t *in);
+
 private:
-    void _start(bool encrypt, const std::uint8_t *nonce, std::uint64_t index);
+    void _start(bool encrypt, const std::uint8_t *nonce, const std::uint8_t *aad,
+                std::size_t aad_len);
+    void _encrypt(const std::uint8_t *aad, std::size_t aad_len, const std::uint8_t *in,
+                  std::size_t len, std::uint8_t *out);
+    void _decrypt(const std::uint8_t *aad, std::size_t aad_len, const std::uint8_t *in,
+                  std::size_t len, std::uint8_t *out);
 
     const CryptoAlgorithmInfo &_info;
     CryptoBytes _key;
