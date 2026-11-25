@@ -36,9 +36,8 @@ CryptoFileHeader cryptoParseHeader(const std::uint8_t *data, const std::size_t l
     std::memcpy(header.file_id.data(), data + 16, header.file_id.size());
     std::memcpy(&header.plain_size, data + 32, sizeof(header.plain_size));
 
-    const CryptoAlgorithmInfo &algorithm = cryptoAlgorithmInfo(header.algorithm);
-    if (header.block_size < CRYPTO_MIN_BLOCK_SIZE || header.block_size > CRYPTO_MAX_BLOCK_SIZE ||
-        len < cryptoHeaderSize(algorithm)) {
+    cryptoAlgorithmInfo(header.algorithm);
+    if (header.block_size < CRYPTO_MIN_BLOCK_SIZE || header.block_size > CRYPTO_MAX_BLOCK_SIZE) {
         throw CryptoIntegrityError("encrypted file header is invalid");
     }
     return header;
