@@ -1,9 +1,9 @@
 #include "crypto/cipher.hpp"
 #include "crypto/encrypted_file.hpp"
 #include "crypto/types.hpp"
-
+#include "crypto/crypto_file_io.hpp"
 #include <gtest/gtest.h>
-
+#include <fstream>
 // The default configuration uses AES-256-GCM with 4 KiB blocks
 TEST(CryptoCipherTest, DefaultConfig) {
     const CryptoConfig config = cryptoDefaultConfig();
@@ -133,6 +133,8 @@ TEST(CryptoKeyTest, SameMasterAndFileIdDecrypt) {
 TEST(CryptoHeaderTest, HeaderRoundTrip) {
     const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
     CryptoFileHeader header;
+    header.algorithm  = CryptoAlgorithm::AES_256_GCM;
+    header.block_size = CRYPTO_DEFAULT_BLOCK_SIZE;
     header.file_id    = CryptoFileId{9};
     header.plain_size = 123456;
     CryptoCipher cipher(aes, CRYPTO_DEVELOPMENT_MASTER_KEY, header.file_id);
@@ -153,6 +155,8 @@ TEST(CryptoHeaderTest, HeaderRoundTrip) {
 TEST(CryptoHeaderTest, TamperedHeaderIsRejected) {
     const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
     CryptoFileHeader header;
+    header.algorithm  = CryptoAlgorithm::AES_256_GCM;
+    header.block_size = CRYPTO_DEFAULT_BLOCK_SIZE;
     header.file_id    = CryptoFileId{9};
     header.plain_size = 1000;
     CryptoCipher cipher(aes, CRYPTO_DEVELOPMENT_MASTER_KEY, header.file_id);
@@ -173,6 +177,8 @@ TEST(CryptoHeaderTest, InvalidHeaderIsRejected) {
 
     const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
     CryptoFileHeader header;
+    header.algorithm  = CryptoAlgorithm::AES_256_GCM;
+    header.block_size = CRYPTO_DEFAULT_BLOCK_SIZE;
     CryptoCipher cipher(aes, CRYPTO_DEVELOPMENT_MASTER_KEY, header.file_id);
     CryptoBytes encoded = cryptoEncodeHeader(header, cipher);
 
@@ -201,4 +207,190 @@ TEST(CryptoHeaderTest, LayoutSizes) {
 
     EXPECT_EQ(cryptoEncryptedFileSize(0, 4096, aes), 68U + 28);
     EXPECT_EQ(cryptoEncryptedFileSize(10000, 4096, aes), 68U + 10000 + 3 * 28);
+}
+
+// Files of several sizes are written with several declared block sizes and read back unchanged;
+// the reader takes the block size from the header and the file on disk matches the layout.
+TEST(CryptoFileTest, WriteThenReadAll) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_round_trip";
+    CryptoConfig config = cryptoDefaultConfig();
+    const CryptoAlgorithmInfo &algorithm = cryptoAlgorithmInfo(config.algorithm);
+    for (const std::uint32_t block_size :
+         {CRYPTO_MIN_BLOCK_SIZE, CRYPTO_DEFAULT_BLOCK_SIZE, 65536U}) {
+        config.block_size = block_size;
+        for (const std::uint64_t size : {0U, 1U, 4096U, 4097U, 3U * 4096 + 5}) {
+            CryptoBytes plain(size);
+            for (std::uint64_t i = 0; i < size; i++) {
+                plain[i] = static_cast<std::uint8_t>(i);
+            }
+            cryptoWriteFile(path, plain.data(), plain.size(), config,
+                            CRYPTO_DEVELOPMENT_MASTER_KEY);
+            EXPECT_EQ(std::filesystem::file_size(path),
+                      cryptoEncryptedFileSize(size, block_size, algorithm));
+
+            CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+            EXPECT_EQ(reader.header().algorithm, algorithm.id);
+            EXPECT_EQ(reader.header().block_size, block_size);
+            EXPECT_EQ(reader.header().plain_size, size);
+            EXPECT_EQ(reader.readAll(), plain);
+        }
+    }
+    std::filesystem::remove(path);
+}
+
+// An invalid block size or an unknown algorithm is rejected and no file is created.
+TEST(CryptoFileTest, InvalidConfigIsRejected) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_invalid_config";
+    const CryptoBytes plain(10, 0x42);
+    CryptoConfig config = cryptoDefaultConfig();
+    config.block_size   = 100;
+    EXPECT_THROW(cryptoWriteFile(path, plain.data(), plain.size(), config,
+                                 CRYPTO_DEVELOPMENT_MASTER_KEY),
+                 CryptoError);
+    config           = cryptoDefaultConfig();
+    config.algorithm = "ROT13";
+    EXPECT_THROW(cryptoWriteFile(path, plain.data(), plain.size(), config,
+                                 CRYPTO_DEVELOPMENT_MASTER_KEY),
+                 CryptoUnsupportedAlgorithm);
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+// The file on disk does not contain the plaintext, and no temporary file is left behind.
+TEST(CryptoFileTest, FileDoesNotContainPlaintext) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "capio_crypto_no_plaintext";
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "data";
+    const std::string secret(10000, 'S');
+    cryptoWriteFile(path, reinterpret_cast<const std::uint8_t *>(secret.data()), secret.size(),
+                    cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    std::ifstream in(path, std::ios::binary);
+    const std::string on_disk((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    EXPECT_EQ(on_disk.find(std::string(16, 'S')), std::string::npos);
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir),
+                            std::filesystem::directory_iterator()),
+              1);
+    std::filesystem::remove_all(dir);
+}
+
+// A single block can be read and decrypted without reading the rest of the file,
+// and an index past the last block is rejected.
+TEST(CryptoFileTest, ReadSingleBlock) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_single_block";
+    CryptoBytes plain(3 * 4096 + 5);
+    for (std::size_t i = 0; i < plain.size(); i++) {
+        plain[i] = static_cast<std::uint8_t>(i / 4096 + 1);
+    }
+    cryptoWriteFile(path, plain.data(), plain.size(), cryptoDefaultConfig(),
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.blockCount(), 4U);
+    EXPECT_EQ(reader.blockPlainSize(3), 5U);
+
+    CryptoBytes block(4096);
+    reader.readBlock(2, block.data());
+    EXPECT_TRUE(std::equal(block.begin(), block.end(), plain.begin() + 2 * 4096));
+    EXPECT_THROW(reader.readBlock(4, block.data()), CryptoError);
+    std::filesystem::remove(path);
+}
+
+// Opening a file with a different master key fails on the header.
+TEST(CryptoFileTest, WrongMasterIsRejected) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_wrong_master";
+    const CryptoBytes plain(1000, 0x42);
+    cryptoWriteFile(path, plain.data(), plain.size(), cryptoDefaultConfig(),
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_THROW(CryptoFileReader(path, CryptoMasterKey{1}), CryptoIntegrityError);
+    std::filesystem::remove(path);
+}
+
+// Changing one byte of a block makes only that block fail; the other blocks still decrypt.
+TEST(CryptoFileTest, TamperedBlockIsRejected) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_tampered";
+    const CryptoConfig config            = cryptoDefaultConfig();
+    const CryptoAlgorithmInfo &algorithm = cryptoAlgorithmInfo(config.algorithm);
+    const CryptoBytes plain(2 * 4096, 0x42);
+    cryptoWriteFile(path, plain.data(), plain.size(), config,
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    const auto position =
+        static_cast<std::streamoff>(cryptoBlockOffset(1, config.block_size, algorithm) + 20);
+    file.seekg(position);
+    const char byte = static_cast<char>(file.get());
+    file.seekp(position);
+    file.put(static_cast<char>(byte ^ 0x01));
+    file.close();
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    CryptoBytes block(4096);
+    EXPECT_NO_THROW(reader.readBlock(0, block.data()));
+    EXPECT_THROW(reader.readBlock(1, block.data()), CryptoIntegrityError);
+    EXPECT_THROW(reader.readAll(), CryptoIntegrityError);
+    std::filesystem::remove(path);
+}
+
+// A file shorter than its header says is rejected when opened.
+TEST(CryptoFileTest, TruncatedFileIsRejected) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_truncated";
+    const CryptoBytes plain(5000, 0x42);
+    cryptoWriteFile(path, plain.data(), plain.size(), cryptoDefaultConfig(),
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    EXPECT_THROW(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoIntegrityError);
+    std::filesystem::remove(path);
+}
+
+// Swapping two encrypted blocks on disk is detected, because each block is bound to its index.
+TEST(CryptoFileTest, SwappedBlocksAreRejected) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_swapped";
+    const CryptoConfig config            = cryptoDefaultConfig();
+    const CryptoAlgorithmInfo &algorithm = cryptoAlgorithmInfo(config.algorithm);
+    CryptoBytes plain(2 * 4096, 0x01);
+    std::fill(plain.begin() + 4096, plain.end(), 0x02);
+    cryptoWriteFile(path, plain.data(), plain.size(), config,
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    std::ifstream in(path, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    const std::size_t first  = cryptoBlockOffset(0, config.block_size, algorithm);
+    const std::size_t second = cryptoBlockOffset(1, config.block_size, algorithm);
+    std::swap_ranges(bytes.begin() + first, bytes.begin() + second, bytes.begin() + second);
+    std::ofstream(path, std::ios::binary) << bytes;
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    CryptoBytes block(4096);
+    EXPECT_THROW(reader.readBlock(0, block.data()), CryptoIntegrityError);
+    EXPECT_THROW(reader.readBlock(1, block.data()), CryptoIntegrityError);
+    std::filesystem::remove(path);
+}
+
+// Plain files and missing files are not recognized as encrypted; encrypted files are.
+TEST(CryptoFileTest, NotEncryptedFileIsDetected) {
+    const std::filesystem::path plain_path =
+        std::filesystem::temp_directory_path() / "capio_crypto_plain.txt";
+    const std::filesystem::path encrypted_path =
+        std::filesystem::temp_directory_path() / "capio_crypto_encrypted";
+    std::ofstream(plain_path) << std::string(100, 'a');
+    const CryptoBytes plain(10, 0x42);
+    cryptoWriteFile(encrypted_path, plain.data(), plain.size(), cryptoDefaultConfig(),
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    EXPECT_FALSE(cryptoIsEncryptedFile(plain_path));
+    EXPECT_FALSE(cryptoIsEncryptedFile(plain_path.string() + ".missing"));
+    EXPECT_TRUE(cryptoIsEncryptedFile(encrypted_path));
+    EXPECT_THROW(CryptoFileReader(plain_path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoError);
+    std::filesystem::remove(plain_path);
+    std::filesystem::remove(encrypted_path);
 }

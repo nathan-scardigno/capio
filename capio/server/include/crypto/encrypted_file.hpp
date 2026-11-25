@@ -8,14 +8,14 @@
 #include "crypto/cipher.hpp"
 #include "crypto/types.hpp"
 
-inline constexpr std::array<char, 8> CRYPTO_FILE_MAGIC = {'C', 'A', 'P', 'I', 'O', 'E', 'N', 'C'};
-inline constexpr std::uint16_t CRYPTO_FILE_VERSION     = 1;
-inline constexpr std::size_t CRYPTO_HEADER_FIELDS_SIZE = 40;
+inline constexpr std::array<char, 8> CRYPTO_FILE_MAGIC   = {'C', 'A', 'P', 'I', 'O', 'E', 'N', 'C'};
+inline constexpr std::uint16_t CRYPTO_FILE_VERSION       = 1;
+inline constexpr std::size_t CRYPTO_HEADER_FIELDS_SIZE   = 40;
 
 struct CryptoFileHeader {
     std::uint16_t version     = CRYPTO_FILE_VERSION;
-    CryptoAlgorithm algorithm = CryptoAlgorithm::AES_256_GCM;
-    std::uint32_t block_size  = CRYPTO_DEFAULT_BLOCK_SIZE;
+    CryptoAlgorithm algorithm{};
+    std::uint32_t block_size  = 0;
     CryptoFileId file_id{};
     std::uint64_t plain_size = 0;
 };
