@@ -11,9 +11,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void cryptoWriteAll(const int fd, const std::uint8_t *data, std::size_t len) {
+static void cryptoWriteAllAt(const int fd, const std::uint8_t *data, std::size_t len,
+                             std::uint64_t offset) {
     while (len > 0) {
-        const ssize_t written = write(fd, data, len);
+        const ssize_t written = pwrite(fd, data, len, static_cast<off_t>(offset));
         if (written < 0) {
             if (errno == EINTR) {
                 continue;
@@ -22,6 +23,7 @@ static void cryptoWriteAll(const int fd, const std::uint8_t *data, std::size_t l
         }
         data += written;
         len -= static_cast<std::size_t>(written);
+        offset += static_cast<std::uint64_t>(written);
     }
 }
 
@@ -44,51 +46,99 @@ static void cryptoReadExact(const int fd, std::uint8_t *data, std::size_t len,
     }
 }
 
-void cryptoWriteFile(const std::filesystem::path &path, const std::uint8_t *data,
-                     const std::uint64_t size, const CryptoConfig &config,
-                     const CryptoMasterKey &master) {
+CryptoFileWriter::CryptoFileWriter(const std::filesystem::path &path, const CryptoConfig &config,
+                                   const CryptoMasterKey &master)
+    : _path(path) {
     const CryptoAlgorithmInfo &algorithm = cryptoAlgorithmInfo(config.algorithm);
     if (config.block_size < CRYPTO_MIN_BLOCK_SIZE || config.block_size > CRYPTO_MAX_BLOCK_SIZE) {
         throw CryptoError("invalid block size " + std::to_string(config.block_size));
     }
-
-    CryptoFileHeader header;
-    header.algorithm  = algorithm.id;
-    header.block_size = config.block_size;
-    header.plain_size = size;
-    if (RAND_bytes(header.file_id.data(), static_cast<int>(header.file_id.size())) != 1) {
+    _header.algorithm  = algorithm.id;
+    _header.block_size = config.block_size;
+    if (RAND_bytes(_header.file_id.data(), static_cast<int>(_header.file_id.size())) != 1) {
         throw CryptoError("cannot generate file id");
     }
-    CryptoCipher cipher(algorithm, master, header.file_id);
-    const CryptoBytes encoded_header = cryptoEncodeHeader(header, cipher);
+    _cipher = std::make_unique<CryptoCipher>(algorithm, master, _header.file_id);
+    _block.resize(config.block_size + _cipher->overhead());
 
-    std::string tmp = path.string() + ".tmpXXXXXX";
-    const int fd    = mkstemp(tmp.data());
-    if (fd < 0) {
-        throw CryptoError("cannot create " + tmp + ": " + std::strerror(errno));
+    _tmp = path.string() + ".tmpXXXXXX";
+    _fd  = mkstemp(_tmp.data());
+    if (_fd < 0) {
+        throw CryptoError("cannot create " + _tmp + ": " + std::strerror(errno));
+    }
+}
+
+CryptoFileWriter::~CryptoFileWriter() {
+    if (_fd >= 0) {
+        close(_fd);
+        unlink(_tmp.c_str());
+    }
+}
+
+void CryptoFileWriter::writeBlock(const std::uint64_t index, const std::uint8_t *data,
+                                  const std::size_t len) {
+    if (_fd < 0) {
+        throw CryptoError("encrypted file already finished");
+    }
+    if (len > _header.block_size) {
+        throw CryptoError("block larger than the block size");
+    }
+    _cipher->encryptBlock(index, data, len, _block.data());
+    cryptoWriteAllAt(_fd, _block.data(), len + _cipher->overhead(),
+                     cryptoBlockOffset(index, _header.block_size, _cipher->info()));
+    if (index >= _written.size()) {
+        _written.resize(index + 1, -1);
+    }
+    _written[index] = static_cast<std::int64_t>(len);
+}
+
+void CryptoFileWriter::finish(const std::uint64_t plain_size) {
+    if (_fd < 0) {
+        throw CryptoError("encrypted file already finished");
     }
     try {
-        cryptoWriteAll(fd, encoded_header.data(), encoded_header.size());
-        CryptoBytes block(config.block_size + cipher.overhead());
-        for (std::uint64_t i = 0; i < cryptoBlockCount(size, config.block_size); i++) {
-            const std::uint64_t start = i * config.block_size;
-            const std::size_t len     = std::min<std::uint64_t>(config.block_size, size - start);
-            cipher.encryptBlock(i, data + start, len, block.data());
-            cryptoWriteAll(fd, block.data(), len + cipher.overhead());
+        const std::uint64_t count = cryptoBlockCount(plain_size, _header.block_size);
+        for (std::uint64_t i = 0; i < count; i++) {
+            const std::uint64_t expected =
+                i + 1 < count ? _header.block_size : plain_size - i * _header.block_size;
+            if (i >= _written.size() || _written[i] != static_cast<std::int64_t>(expected)) {
+                throw CryptoError("block " + std::to_string(i) + " is missing or incomplete");
+            }
         }
-        if (fsync(fd) != 0) {
-            throw CryptoError(std::string("fsync failed: ") + std::strerror(errno));
+        _header.plain_size                = plain_size;
+        const CryptoBytes encoded_header = cryptoEncodeHeader(_header, *_cipher);
+        cryptoWriteAllAt(_fd, encoded_header.data(), encoded_header.size(), 0);
+
+        const std::uint64_t size =
+            cryptoEncryptedFileSize(plain_size, _header.block_size, _cipher->info());
+        if (ftruncate(_fd, static_cast<off_t>(size)) != 0 || fsync(_fd) != 0) {
+            throw CryptoError(std::string("cannot sync encrypted file: ") + std::strerror(errno));
         }
     } catch (...) {
-        close(fd);
-        unlink(tmp.c_str());
+        close(_fd);
+        _fd = -1;
+        unlink(_tmp.c_str());
         throw;
     }
-    if (close(fd) != 0 || rename(tmp.c_str(), path.c_str()) != 0) {
+    const int closed = close(_fd);
+    _fd              = -1;
+    if (closed != 0 || rename(_tmp.c_str(), _path.c_str()) != 0) {
         const std::string error = std::strerror(errno);
-        unlink(tmp.c_str());
-        throw CryptoError("cannot write " + path.string() + ": " + error);
+        unlink(_tmp.c_str());
+        throw CryptoError("cannot write " + _path.string() + ": " + error);
     }
+}
+
+void cryptoWriteFile(const std::filesystem::path &path, const std::uint8_t *data,
+                     const std::uint64_t size, const CryptoConfig &config,
+                     const CryptoMasterKey &master) {
+    CryptoFileWriter writer(path, config, master);
+    for (std::uint64_t i = 0; i < cryptoBlockCount(size, config.block_size); i++) {
+        const std::uint64_t start = i * config.block_size;
+        const std::size_t len     = std::min<std::uint64_t>(config.block_size, size - start);
+        writer.writeBlock(i, data + start, len);
+    }
+    writer.finish(size);
 }
 
 bool cryptoIsEncryptedFile(const std::filesystem::path &path) {
@@ -156,6 +206,27 @@ void CryptoFileReader::readBlock(const std::uint64_t index, std::uint8_t *out) {
     cryptoReadExact(_fd, encrypted.data(), len,
                     cryptoBlockOffset(index, _header.block_size, _cipher->info()));
     _cipher->decryptBlock(index, encrypted.data(), len, out);
+}
+
+void CryptoFileReader::readRange(const std::uint64_t offset, const std::size_t len,
+                                 std::uint8_t *out) {
+    if (offset > _header.plain_size || len > _header.plain_size - offset) {
+        throw CryptoError("range past the end of the file");
+    }
+    if (len == 0) {
+        return;
+    }
+    const std::uint64_t first = offset / _header.block_size;
+    const std::uint64_t last  = (offset + len - 1) / _header.block_size;
+    CryptoBytes block(_header.block_size);
+    for (std::uint64_t i = first; i <= last; i++) {
+        readBlock(i, block.data());
+        const std::uint64_t block_start = i * _header.block_size;
+        const std::uint64_t from        = std::max(offset, block_start);
+        const std::uint64_t to =
+            std::min<std::uint64_t>(offset + len, block_start + blockPlainSize(i));
+        std::memcpy(out + (from - offset), block.data() + (from - block_start), to - from);
+    }
 }
 
 CryptoBytes CryptoFileReader::readAll() {

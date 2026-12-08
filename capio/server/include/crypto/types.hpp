@@ -16,10 +16,12 @@ using CryptoMasterKey = std::array<std::uint8_t, CRYPTO_MASTER_KEY_SIZE>;
 using CryptoFileId = std::array<std::uint8_t, CRYPTO_FILE_ID_SIZE>;
 using CryptoBytes = std::vector<std::uint8_t>;
 
+// AEAD algorithm id stored in the file header. To add one add a value and a row in types.cpp
 enum class CryptoAlgorithm : std::uint16_t {
     AES_256_GCM = 1,
 };
 
+// Name and sizes of a supported algorithm
 struct CryptoAlgorithmInfo {
     CryptoAlgorithm id;
     std::string_view name;
@@ -43,6 +45,7 @@ class CryptoUnsupportedAlgorithm : public CryptoError {
     using CryptoError::CryptoError;
 };
 
+// Look up a supported algorithm by id or name
 const CryptoAlgorithmInfo &cryptoAlgorithmInfo(CryptoAlgorithm id);
 const CryptoAlgorithmInfo &cryptoAlgorithmInfo(std::string_view name);
 
