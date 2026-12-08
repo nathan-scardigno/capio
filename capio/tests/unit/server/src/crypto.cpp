@@ -2,8 +2,13 @@
 #include "crypto/encrypted_file.hpp"
 #include "crypto/types.hpp"
 #include "crypto/crypto_file_io.hpp"
-#include <gtest/gtest.h>
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
+
+#include <gtest/gtest.h>
 // The default configuration uses AES-256-GCM with 4 KiB blocks
 TEST(CryptoCipherTest, DefaultConfig) {
     const CryptoConfig config = cryptoDefaultConfig();
@@ -393,4 +398,205 @@ TEST(CryptoFileTest, NotEncryptedFileIsDetected) {
     EXPECT_THROW(CryptoFileReader(plain_path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoError);
     std::filesystem::remove(plain_path);
     std::filesystem::remove(encrypted_path);
+}
+
+// Blocks written in reverse order produce the same file as a sequential write
+TEST(CryptoWriterTest, BlocksOutOfOrder) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_out_of_order";
+    CryptoBytes plain(2 * 4096 + 100);
+    for (std::size_t i = 0; i < plain.size(); i++) {
+        plain[i] = static_cast<std::uint8_t>(i / 4096 + 1);
+    }
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    writer.writeBlock(2, plain.data() + 2 * 4096, 100);
+    writer.writeBlock(1, plain.data() + 4096, 4096);
+    writer.writeBlock(0, plain.data(), 4096);
+    writer.finish(plain.size());
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), plain);
+    std::filesystem::remove(path);
+}
+
+// A block written partially and then rewritten complete keeps only the final data
+TEST(CryptoWriterTest, PartialBlockIsRewritten) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_partial_block";
+    CryptoBytes plain(4096 + 10, 0x02);
+    const CryptoBytes partial(1000, 0x01);
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    writer.writeBlock(0, partial.data(), partial.size());
+    writer.writeBlock(1, plain.data() + 4096, 10);
+    writer.writeBlock(0, plain.data(), 4096);
+    writer.finish(plain.size());
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), plain);
+    std::filesystem::remove(path);
+}
+
+// finish() with a missing or incomplete block fails and leaves no file behind
+TEST(CryptoWriterTest, IncompleteFileIsRejected) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "capio_crypto_incomplete";
+    std::filesystem::create_directories(dir);
+    const CryptoBytes plain(2 * 4096, 0x42);
+    CryptoFileWriter writer(dir / "data", cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    writer.writeBlock(0, plain.data(), 4096);
+    writer.writeBlock(1, plain.data(), 100);
+    EXPECT_THROW(writer.finish(plain.size()), CryptoError);
+    EXPECT_THROW(writer.writeBlock(1, plain.data(), 4096), CryptoError);
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
+// A writer destroyed without finish() leaves neither the file nor the temporary file
+TEST(CryptoWriterTest, UnfinishedWriterLeavesNothing) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "capio_crypto_unfinished";
+    std::filesystem::create_directories(dir);
+    const CryptoBytes plain(5000, 0x42);
+    {
+        CryptoFileWriter writer(dir / "data", cryptoDefaultConfig(),
+                                CRYPTO_DEVELOPMENT_MASTER_KEY);
+        writer.writeBlock(0, plain.data(), 4096);
+        EXPECT_THROW(writer.writeBlock(1, plain.data(), 5000), CryptoError);
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
+// Data arrives in chunks not aligned to blocks, as from a producer: every block touched by a
+// chunk is written again with what has arrived so far, and the final file is correct
+TEST(CryptoWriterTest, ChunkedProducer) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_chunked";
+    CryptoConfig config = cryptoDefaultConfig();
+    config.block_size   = 512;
+    CryptoBytes plain(5 * 512 + 77);
+    for (std::size_t i = 0; i < plain.size(); i++) {
+        plain[i] = static_cast<std::uint8_t>(i * 7);
+    }
+
+    CryptoFileWriter writer(path, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    std::size_t received = 0;
+    while (received < plain.size()) {
+        const std::size_t chunk = std::min<std::size_t>(300, plain.size() - received);
+        const std::uint64_t first = received / config.block_size;
+        received += chunk;
+        const std::uint64_t last = (received - 1) / config.block_size;
+        for (std::uint64_t i = first; i <= last; i++) {
+            const std::size_t start = i * config.block_size;
+            const std::size_t len   = std::min<std::size_t>(config.block_size, received - start);
+            writer.writeBlock(i, plain.data() + start, len);
+        }
+    }
+    writer.finish(plain.size());
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.header().block_size, 512U);
+    EXPECT_EQ(reader.readAll(), plain);
+    std::filesystem::remove(path);
+}
+
+// Blocks reach the disk while the file is being written
+TEST(CryptoWriterTest, BlocksReachDiskBeforeFinish) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "capio_crypto_streaming";
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "data";
+    const CryptoBytes plain(2 * 4096, 0x42);
+    const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
+
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    writer.writeBlock(0, plain.data(), 4096);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    const std::filesystem::path tmp = std::filesystem::directory_iterator(dir)->path();
+    EXPECT_GE(std::filesystem::file_size(tmp), cryptoBlockOffset(1, 4096, aes));
+
+    writer.writeBlock(1, plain.data() + 4096, 4096);
+    writer.finish(plain.size());
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_FALSE(std::filesystem::exists(tmp));
+    std::filesystem::remove_all(dir);
+}
+
+// A region written again after being encrypted ends up with the new data
+TEST(CryptoWriterTest, OverwrittenBlockKeepsNewData) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_overwritten";
+    CryptoBytes plain(3 * 4096, 0x01);
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    for (std::uint64_t i = 0; i < 3; i++) {
+        writer.writeBlock(i, plain.data() + i * 4096, 4096);
+    }
+    std::fill(plain.begin() + 4096 + 100, plain.begin() + 4096 + 200, 0x09);
+    writer.writeBlock(1, plain.data() + 4096, 4096);
+    writer.finish(plain.size());
+
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), plain);
+    std::filesystem::remove(path);
+}
+
+// An empty file is one empty block, after finish() the writer refuses further use
+TEST(CryptoWriterTest, EmptyFileAndFinishOnce) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_writer_empty";
+    const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    writer.writeBlock(0, nullptr, 0);
+    writer.finish(0);
+    EXPECT_THROW(writer.finish(0), CryptoError);
+    EXPECT_THROW(writer.writeBlock(0, nullptr, 0), CryptoError);
+
+    EXPECT_EQ(std::filesystem::file_size(path), cryptoEncryptedFileSize(0, 4096, aes));
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_TRUE(reader.readAll().empty());
+    std::filesystem::remove(path);
+}
+
+// A file that shrinks before finish(), blocks written past the new end are dropped
+TEST(CryptoWriterTest, BlocksPastTheEndAreDropped) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_shrunk";
+    const CryptoAlgorithmInfo &aes = cryptoAlgorithmInfo(CryptoAlgorithm::AES_256_GCM);
+    const CryptoBytes plain(3 * 4096, 0x42);
+    CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    for (std::uint64_t i = 0; i < 3; i++) {
+        writer.writeBlock(i, plain.data() + i * 4096, 4096);
+    }
+    writer.writeBlock(1, plain.data() + 4096, 50);
+    writer.finish(4096 + 50);
+
+    EXPECT_EQ(std::filesystem::file_size(path), cryptoEncryptedFileSize(4096 + 50, 4096, aes));
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), CryptoBytes(4096 + 50, 0x42));
+    std::filesystem::remove(path);
+}
+
+// A range of bytes is read from the blocks that cover it: inside one block, across two
+// blocks, up to the end of the file, a range past the end is rejected
+TEST(CryptoReaderTest, ReadRange) {
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "capio_crypto_range";
+    CryptoBytes plain(3 * 4096 + 500);
+    for (std::size_t i = 0; i < plain.size(); i++) {
+        plain[i] = static_cast<std::uint8_t>(i * 13);
+    }
+    cryptoWriteFile(path, plain.data(), plain.size(), cryptoDefaultConfig(),
+                    CRYPTO_DEVELOPMENT_MASTER_KEY);
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    CryptoBytes out(300);
+    reader.readRange(10, 100, out.data());
+    EXPECT_TRUE(std::equal(out.begin(), out.begin() + 100, plain.begin() + 10));
+    reader.readRange(4000, 300, out.data());
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), plain.begin() + 4000));
+    reader.readRange(plain.size() - 100, 100, out.data());
+    EXPECT_TRUE(std::equal(out.begin(), out.begin() + 100, plain.end() - 100));
+    EXPECT_NO_THROW(reader.readRange(plain.size(), 0, out.data()));
+    EXPECT_THROW(reader.readRange(plain.size() - 50, 100, out.data()), CryptoError);
+    std::filesystem::remove(path);
 }
