@@ -600,3 +600,29 @@ TEST(CryptoReaderTest, ReadRange) {
     EXPECT_THROW(reader.readRange(plain.size() - 50, 100, out.data()), CryptoError);
     std::filesystem::remove(path);
 }
+
+// The CAPIO-CL alias of an algorithm finds the same table entry as its OpenSSL name
+TEST(CryptoConfigTest, AliasLookup) {
+    EXPECT_EQ(&cryptoAlgorithmInfo("aes-256"), &cryptoAlgorithmInfo("AES-256-GCM"));
+    EXPECT_THROW(cryptoAlgorithmInfo(""), CryptoUnsupportedAlgorithm);
+}
+
+// Values read from CAPIO-CL become a configuration with the OpenSSL name; invalid ones are rejected
+TEST(CryptoConfigTest, MakeConfig) {
+    const CryptoConfig config = cryptoMakeConfig("aes-256", 65536);
+    EXPECT_EQ(config.algorithm, "AES-256-GCM");
+    EXPECT_EQ(config.block_size, 65536U);
+    EXPECT_THROW(cryptoMakeConfig("ROT13", 4096), CryptoUnsupportedAlgorithm);
+    EXPECT_THROW(cryptoMakeConfig("aes-256", 0), CryptoError);
+    EXPECT_THROW(cryptoMakeConfig("aes-256", -4096), CryptoError);
+    EXPECT_THROW(cryptoMakeConfig("aes-256", 1L << 40), CryptoError);
+}
+
+// A hexadecimal key decodes to its bytes; wrong length or digits are rejected
+TEST(CryptoConfigTest, ParseMasterKey) {
+    const std::string hex = "000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F";
+    EXPECT_EQ(cryptoParseMasterKey(hex), CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_THROW(cryptoParseMasterKey(""), CryptoError);
+    EXPECT_THROW(cryptoParseMasterKey(hex.substr(2)), CryptoError);
+    EXPECT_THROW(cryptoParseMasterKey(hex.substr(0, 62) + "zz"), CryptoError);
+}

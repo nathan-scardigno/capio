@@ -28,6 +28,7 @@ struct CryptoAlgorithmInfo {
     std::size_t key_size;
     std::size_t nonce_size;
     std::size_t tag_size;
+    std::string_view alias;
 };
 
 class CryptoError : public std::runtime_error {
@@ -58,9 +59,11 @@ struct CryptoConfig {
     std::uint32_t block_size = CRYPTO_DEFAULT_BLOCK_SIZE;
 };
 
-// hardcoded encryption parameters
 inline CryptoConfig cryptoDefaultConfig() { return {}; }
 
+CryptoConfig cryptoMakeConfig(std::string_view algorithm, long block_size);
+
+CryptoMasterKey cryptoParseMasterKey(std::string_view hex);
 // development master key, public and hardcoded
 inline constexpr CryptoMasterKey CRYPTO_DEVELOPMENT_MASTER_KEY = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
