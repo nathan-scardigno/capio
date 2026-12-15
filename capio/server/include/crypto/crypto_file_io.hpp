@@ -19,7 +19,6 @@ bool cryptoIsEncryptedFile(const std::filesystem::path &path);
 
 class CryptoFileWriter {
     std::filesystem::path _path;
-    std::string _tmp;
     int _fd = -1;
     CryptoFileHeader _header;
     std::unique_ptr<CryptoCipher> _cipher;

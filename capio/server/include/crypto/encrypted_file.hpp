@@ -11,6 +11,7 @@
 inline constexpr std::array<char, 8> CRYPTO_FILE_MAGIC   = {'C', 'A', 'P', 'I', 'O', 'E', 'N', 'C'};
 inline constexpr std::uint16_t CRYPTO_FILE_VERSION       = 1;
 inline constexpr std::size_t CRYPTO_HEADER_FIELDS_SIZE   = 40;
+inline constexpr std::uint64_t CRYPTO_SIZE_IN_PROGRESS     = UINT64_MAX;
 
 struct CryptoFileHeader {
     std::uint16_t version     = CRYPTO_FILE_VERSION;

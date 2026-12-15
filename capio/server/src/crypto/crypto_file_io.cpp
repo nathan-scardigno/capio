@@ -61,17 +61,26 @@ CryptoFileWriter::CryptoFileWriter(const std::filesystem::path &path, const Cryp
     _cipher = std::make_unique<CryptoCipher>(algorithm, master, _header.file_id);
     _block.resize(config.block_size + _cipher->overhead());
 
-    _tmp = path.string() + ".tmpXXXXXX";
-    _fd  = mkstemp(_tmp.data());
+    _fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (_fd < 0) {
-        throw CryptoError("cannot create " + _tmp + ": " + std::strerror(errno));
+        throw CryptoError("cannot create " + path.string() + ": " + std::strerror(errno));
+    }
+    try {
+        _header.plain_size               = CRYPTO_SIZE_IN_PROGRESS;
+        const CryptoBytes encoded_header = cryptoEncodeHeader(_header, *_cipher);
+        cryptoWriteAllAt(_fd, encoded_header.data(), encoded_header.size(), 0);
+    } catch (...) {
+        close(_fd);
+        _fd = -1;
+        unlink(path.c_str());
+        throw;
     }
 }
 
 CryptoFileWriter::~CryptoFileWriter() {
     if (_fd >= 0) {
         close(_fd);
-        unlink(_tmp.c_str());
+        unlink(_path.c_str());
     }
 }
 
@@ -117,14 +126,14 @@ void CryptoFileWriter::finish(const std::uint64_t plain_size) {
     } catch (...) {
         close(_fd);
         _fd = -1;
-        unlink(_tmp.c_str());
+        unlink(_path.c_str());
         throw;
     }
     const int closed = close(_fd);
     _fd              = -1;
-    if (closed != 0 || rename(_tmp.c_str(), _path.c_str()) != 0) {
+    if (closed != 0) {
         const std::string error = std::strerror(errno);
-        unlink(_tmp.c_str());
+        unlink(_path.c_str());
         throw CryptoError("cannot write " + _path.string() + ": " + error);
     }
 }
@@ -171,6 +180,9 @@ CryptoFileReader::CryptoFileReader(const std::filesystem::path &path,
         CryptoBytes encoded_header(cryptoHeaderSize(algorithm));
         cryptoReadExact(_fd, encoded_header.data(), encoded_header.size(), 0);
         cryptoVerifyHeader(encoded_header.data(), *_cipher);
+        if (_header.plain_size == CRYPTO_SIZE_IN_PROGRESS) {
+            throw CryptoError("encrypted file is still being written");
+        }
 
         struct stat st {};
         if (fstat(_fd, &st) != 0 ||
