@@ -2,11 +2,14 @@
 #include "crypto/encrypted_file.hpp"
 #include "crypto/types.hpp"
 #include "crypto/crypto_file_io.hpp"
+#include "storage/capio_crypto_file.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include <gtest/gtest.h>
 // The default configuration uses AES-256-GCM with 4 KiB blocks
@@ -511,14 +514,14 @@ TEST(CryptoWriterTest, BlocksReachDiskBeforeFinish) {
 
     CryptoFileWriter writer(path, cryptoDefaultConfig(), CRYPTO_DEVELOPMENT_MASTER_KEY);
     writer.writeBlock(0, plain.data(), 4096);
-    EXPECT_FALSE(std::filesystem::exists(path));
-    const std::filesystem::path tmp = std::filesystem::directory_iterator(dir)->path();
-    EXPECT_GE(std::filesystem::file_size(tmp), cryptoBlockOffset(1, 4096, aes));
+    EXPECT_GE(std::filesystem::file_size(path), cryptoBlockOffset(1, 4096, aes));
+    EXPECT_TRUE(cryptoIsEncryptedFile(path));
+    EXPECT_THROW(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoError);
 
     writer.writeBlock(1, plain.data() + 4096, 4096);
     writer.finish(plain.size());
-    EXPECT_TRUE(std::filesystem::exists(path));
-    EXPECT_FALSE(std::filesystem::exists(tmp));
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), plain);
     std::filesystem::remove_all(dir);
 }
 
@@ -625,4 +628,173 @@ TEST(CryptoConfigTest, ParseMasterKey) {
     EXPECT_THROW(cryptoParseMasterKey(""), CryptoError);
     EXPECT_THROW(cryptoParseMasterKey(hex.substr(2)), CryptoError);
     EXPECT_THROW(cryptoParseMasterKey(hex.substr(0, 62) + "zz"), CryptoError);
+}
+
+// Writes through the queue are encrypted as they complete blocks; dump publishes the whole file
+TEST(CapioCryptoFileTest, WritesEncryptedCopy) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "capio_crypto_file_a";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "out.dat";
+
+    CryptoConfig config;
+    config.block_size = 512;
+    CapioCryptoFile file(0, 1, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    file.setPath(path);
+    file.createBuffer(path, true);
+    SPSCQueue queue("crypto_queue_a", CAPIO_CACHE_LINES_DEFAULT, CAPIO_CACHE_LINE_SIZE_DEFAULT,
+                    "test_wf");
+
+    CryptoBytes data(5000);
+    for (std::size_t i = 0; i < data.size(); i++) {
+        data[i] = static_cast<std::uint8_t>(i * 13);
+    }
+    for (off64_t offset = 0; offset < static_cast<off64_t>(data.size()); offset += 300) {
+        const off64_t end = std::min<off64_t>(offset + 300, data.size());
+        if (end > file.getBufSize()) {
+            file.expandBuffer(end);
+        }
+        queue.write(reinterpret_cast<const char *>(data.data() + offset), end - offset);
+        file.readFromQueue(queue, offset, end - offset);
+        file.insertSector(offset, end);
+    }
+    cryptoEncryptionMonitor().waitIdle();
+    EXPECT_TRUE(cryptoIsEncryptedFile(path));
+    EXPECT_THROW(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoError);
+
+    file.dump();
+    cryptoEncryptionMonitor().waitIdle();
+    ASSERT_TRUE(cryptoIsEncryptedFile(path));
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.header().block_size, 512U);
+    EXPECT_EQ(reader.readAll(), data);
+    std::filesystem::remove_all(dir);
+}
+
+// Holes are encrypted as zeros, and data overwritten after its block was encrypted is kept
+TEST(CapioCryptoFileTest, HolesAndOverwrites) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "capio_crypto_file_b";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "out.dat";
+
+    CryptoConfig config;
+    config.block_size = 512;
+    CapioCryptoFile file(0, 1, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    file.setPath(path);
+    file.createBuffer(path, true);
+    SPSCQueue queue("crypto_queue_b", CAPIO_CACHE_LINES_DEFAULT, CAPIO_CACHE_LINE_SIZE_DEFAULT,
+                    "test_wf");
+
+    CryptoBytes expected(1700, 0);
+    const std::vector<std::tuple<off64_t, off64_t, std::uint8_t>> writes = {
+        {0, 600, 'a'}, {1500, 1700, 'b'}, {100, 200, 'c'}};
+    for (const auto &[offset, end, value] : writes) {
+        if (end > file.getBufSize()) {
+            file.expandBuffer(end);
+        }
+        const CryptoBytes chunk(end - offset, value);
+        std::fill(expected.begin() + offset, expected.begin() + end, value);
+        queue.write(reinterpret_cast<const char *>(chunk.data()), end - offset);
+        file.readFromQueue(queue, offset, end - offset);
+        file.insertSector(offset, end);
+    }
+
+    file.dump();
+    cryptoEncryptionMonitor().waitIdle();
+    CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    EXPECT_EQ(reader.readAll(), expected);
+    std::filesystem::remove_all(dir);
+}
+
+// A second dump publishes the data written after the first one
+TEST(CapioCryptoFileTest, SecondDumpPublishesNewData) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "capio_crypto_file_c";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "out.dat";
+
+    CryptoConfig config;
+    config.block_size = 512;
+    CapioCryptoFile file(0, 1, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    file.setPath(path);
+    file.createBuffer(path, true);
+    SPSCQueue queue("crypto_queue_c", CAPIO_CACHE_LINES_DEFAULT, CAPIO_CACHE_LINE_SIZE_DEFAULT,
+                    "test_wf");
+
+    const CryptoBytes data(1200, 'x');
+    file.expandBuffer(600);
+    queue.write(reinterpret_cast<const char *>(data.data()), 600);
+    file.readFromQueue(queue, 0, 600);
+    file.insertSector(0, 600);
+    file.dump();
+    cryptoEncryptionMonitor().waitIdle();
+    EXPECT_EQ(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY).header().plain_size, 600U);
+
+    file.expandBuffer(1200);
+    queue.write(reinterpret_cast<const char *>(data.data()), 600);
+    file.readFromQueue(queue, 600, 600);
+    file.insertSector(600, 1200);
+    file.dump();
+    cryptoEncryptionMonitor().waitIdle();
+    EXPECT_EQ(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY).readAll(), data);
+    std::filesystem::remove_all(dir);
+}
+
+// A file deleted before its dump leaves neither the encrypted file nor a temporary file
+TEST(CapioCryptoFileTest, DeletedBeforeDumpLeavesNothing) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "capio_crypto_file_d";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "out.dat";
+    {
+        CryptoConfig config;
+        config.block_size = 512;
+        CapioCryptoFile file(0, 1, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+        file.setPath(path);
+        file.createBuffer(path, true);
+        SPSCQueue queue("crypto_queue_d", CAPIO_CACHE_LINES_DEFAULT,
+                        CAPIO_CACHE_LINE_SIZE_DEFAULT, "test_wf");
+        const CryptoBytes data(2000, 'z');
+        file.expandBuffer(2000);
+        queue.write(reinterpret_cast<const char *>(data.data()), 2000);
+        file.readFromQueue(queue, 0, 2000);
+        file.insertSector(0, 2000);
+    }
+    cryptoEncryptionMonitor().waitIdle();
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
+// An encrypted file on the file system is decrypted into memory and committed; a wrong key is refused
+TEST(CapioCryptoFileTest, LoadEncrypted) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "capio_crypto_file_e";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path path = dir / "in.dat";
+
+    CryptoConfig config;
+    config.block_size = 512;
+    CryptoBytes data(3000);
+    for (std::size_t i = 0; i < data.size(); i++) {
+        data[i] = static_cast<std::uint8_t>(i * 7);
+    }
+    cryptoWriteFile(path, data.data(), data.size(), config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+
+    CapioCryptoFile file(0, 1, config, CRYPTO_DEVELOPMENT_MASTER_KEY);
+    file.setPath(path);
+    file.createBuffer(path, true);
+    file.loadEncrypted();
+    cryptoDecryptionMonitor().waitIdle();
+    EXPECT_TRUE(file.isCommitted());
+    EXPECT_EQ(file.getSectorEnd(0), 3000);
+    EXPECT_EQ(CryptoBytes(file.getBuffer(), file.getBuffer() + data.size()), data);
+
+    CryptoMasterKey wrong = CRYPTO_DEVELOPMENT_MASTER_KEY;
+    wrong[0] ^= 1;
+    CapioCryptoFile other(0, 1, config, wrong);
+    other.setPath(path);
+    other.createBuffer(path, true);
+    EXPECT_THROW(other.loadEncrypted(), CryptoIntegrityError);
+    std::filesystem::remove_all(dir);
 }

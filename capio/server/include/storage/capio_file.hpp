@@ -146,7 +146,7 @@ class CapioFile {
     CapioFile &operator=(const CapioFile &) = delete;
 
     /** @brief Destructor. Cleans up allocated buffers and file descriptors. */
-    ~CapioFile();
+    virtual ~CapioFile();
 
     /// @brief The path of the file, empty if it is not stored by a StorageManager
     [[nodiscard]] const std::filesystem::path &path() const;
@@ -298,7 +298,7 @@ class CapioFile {
     void expandBuffer(off64_t data_size);
 
     /** @brief Dump _buf buffer to the file system. */
-    void dump();
+    virtual void dump();
 
     /**
      * @brief Tracks a new data range in the file.
@@ -319,8 +319,8 @@ class CapioFile {
      * @param offset Destination offset in this file.
      * @param nbytes Number of bytes.
      */
-    void read(SPSCQueue &queue, off64_t offset, off64_t nbytes);
-
+    virtual void read(SPSCQueue &queue, off64_t offset, off64_t nbytes);
+    
     /**
      * @brief Read from another server, with a blocking receive.
      * @param node Source node identifier.
