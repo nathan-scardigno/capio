@@ -149,7 +149,6 @@ void CapioCryptoFile::loadEncrypted() {
                         insertSector(start, start + static_cast<off64_t>(length));
                     }
                 } catch (const std::exception &exception) {
-                    // TODO: the open fails; a specific error (EIO) needs a new reply
                     CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR, "Could not decrypt block %lu of %s: %s",
                                      static_cast<unsigned long>(i), source.c_str(),
                                      exception.what());

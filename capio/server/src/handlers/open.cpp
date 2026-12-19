@@ -11,8 +11,10 @@
 
 #include "client-manager/client_manager.hpp"
 #include "common/requests.hpp"
+#include "crypto/crypto_file_io.hpp"
 #include "remote/home_node_service.hpp"
 #include "remote/requests.hpp"
+#include "storage/capio_crypto_file.hpp"
 #include "storage/fs_storage_manager.hpp"
 #include "storage/manager.hpp"
 #include "utils/capiocl_adapter.hpp"
@@ -61,8 +63,42 @@ void handle_create_exclusive(int tid, int fd, const std::filesystem::path &path,
     }
 }
 
+static void handle_open_encrypted(const int tid, const int fd, const std::filesystem::path &path) {
+    START_LOG(gettid(), "call(tid=%d, fd=%d, path=%s)", tid, fd, path.c_str());
+    auto *c_file = dynamic_cast<CapioCryptoFile *>(&storage_manager->addFile(path));
+    try {
+        if (c_file == nullptr) {
+            throw CryptoError("no encryption key");
+        }
+        c_file->loadEncrypted();
+    } catch (const std::exception &exception) {
+        CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR, "Cannot open encrypted file %s: %s", path.c_str(),
+                         exception.what());
+        storage_manager->remove(path);
+        client_manager->replyToClient(tid, 1);
+        return;
+    }
+    home_node_service->setHome(path);
+    thread_manager().startWaiter(thread_name("open", path, tid, "its decryption"),
+                                 [c_file, path, tid, fd] {
+                                     if (c_file->waitLoaded()) {
+                                         update_file_metadata(path, tid, fd, false, 0);
+                                         client_manager->replyToClient(tid, 0);
+                                     } else {
+                                         storage_manager->remove(path);
+                                         client_manager->replyToClient(tid, 1);
+                                     }
+                                 });
+}
+
 void handle_open(int tid, int fd, const std::filesystem::path &path) {
     START_LOG(gettid(), "call(tid=%d, fd=%d, path_cstr=%s)", tid, fd, path.c_str());
+
+    if (!storage_manager->tryGet(path) && fs_root().known() &&
+        cryptoIsEncryptedFile(fs_root().real(path))) {
+        handle_open_encrypted(tid, fd, path);
+        return;
+    }
 
     // lookup() is last because it may ask the other servers (short circuit evaluation)
     if (home_node_service->getHome(path) || home_node_service->lookup(path)) {

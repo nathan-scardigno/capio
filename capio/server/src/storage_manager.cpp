@@ -10,7 +10,10 @@
 
 #include "common/dirent.hpp"
 #include "common/requests.hpp"
+#include "crypto/crypto_file_io.hpp"
+#include "crypto/types.hpp"
 #include "remote/home_node_service.hpp"
+#include "storage/capio_crypto_file.hpp"
 #include "storage/capio_file.hpp"
 #include "storage/manager.hpp"
 #include "utils/capiocl_adapter.hpp"
@@ -99,7 +102,7 @@ StorageManager::tryGet(const std::filesystem::path &path) const {
         return {};
     } else {
         LOG("File found. returning contained item");
-        return {const_cast<CapioFile &>(it->second)};
+        return {*it->second};
     }
 }
 CapioFile &StorageManager::get(const std::filesystem::path &path) const {
@@ -109,7 +112,7 @@ CapioFile &StorageManager::get(const std::filesystem::path &path) const {
         ERR_EXIT("File %s was not found in local storage", path.c_str());
     }
 
-    return const_cast<CapioFile &>(_storage.at(path));
+    return *_storage.at(path);
 }
 CapioFile &StorageManager::get(const pid_t pid, const int fd) const {
     START_LOG(gettid(), "call(pid=%d, fd=%d)", pid, fd);
@@ -183,7 +186,7 @@ void StorageManager::rename(const std::filesystem::path &oldpath,
 
     auto node  = _storage.extract(oldpath);
     node.key() = newpath;
-    node.mapped().setPath(newpath);
+    node.mapped()->setPath(newpath);
     _storage.insert(std::move(node));
 }
 
@@ -245,13 +248,39 @@ CapioFile &StorageManager::_add(const std::filesystem::path &path, bool is_dir, 
 
     {
         const std::lock_guard lg(_mutex_storage);
-        const auto [it, added] =
-            _storage.try_emplace(path, is_dir, n_file, permanent, init_size, n_close_count);
-        if (added) {
-            it->second.setPath(path);
+
+        if (const auto it = _storage.find(path); it != _storage.end()) {
+            return *it->second;
         }
+
+        std::unique_ptr<CapioFile> file;
+        if (!is_dir && fs_root().known()) {
+            const auto crypto = CapioCLEngine::get().getCryptoConfig(path);
+            if ((permanent && crypto.isEnabled()) || cryptoIsEncryptedFile(fs_root().real(path))) {
+                try {
+                    const CryptoConfig config =
+                        crypto.isEnabled()
+                            ? cryptoMakeConfig(crypto.getAlgorithm(), crypto.getBlockSize())
+                            : cryptoDefaultConfig();
+                    file = std::make_unique<CapioCryptoFile>(init_size, n_close_count, config,
+                                                             cryptoMasterKeyFor(path));
+                } catch (const std::exception &exception) {
+                    CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR,
+                                     "%s stays in memory only: invalid encryption settings (%s)",
+                                     path.c_str(), exception.what());
+                    permanent = false;
+                }
+            }
+        }
+        if (!file) {
+            file = std::make_unique<CapioFile>(is_dir, n_file, permanent, init_size, n_close_count);
+        }
+
+        file->setPath(path);
+        CapioFile &added = *file;
+        _storage.emplace(path, std::move(file));
+        return added;
     }
-    return _storage[path];
 }
 
 void StorageManager::dup(const pid_t tid, const int old_fd, const int new_fd) {
@@ -330,7 +359,7 @@ void StorageManager::removeFromTid(const pid_t tid, const int fd) {
 void StorageManager::_addNewFdToMap(const pid_t tid, const int fd,
                                     const std::filesystem::path &path, off64_t offset) {
     _opened_fd_map[tid][fd]._path    = path;
-    _opened_fd_map[tid][fd]._pointer = &_storage[path];
+    _opened_fd_map[tid][fd]._pointer = _storage.at(path).get();
     _opened_fd_map[tid][fd]._offset  = std::make_shared<off64_t>(offset);
 }
 
@@ -338,9 +367,9 @@ void StorageManager::_addNewFdToStorage(const pid_t tid, const int fd,
                                         const std::filesystem::path &path,
                                         const bool register_open = true) {
     if (register_open) {
-        _storage[path].open();
+        _storage.at(path)->open();
     }
-    _storage[path].addFd(tid, fd);
+    _storage.at(path)->addFd(tid, fd);
 }
 
 void StorageManager::addFileToTid(const pid_t tid, const int fd, const std::filesystem::path &path,

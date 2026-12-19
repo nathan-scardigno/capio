@@ -15,6 +15,7 @@
 #include "remote/backend.hpp"
 #include "remote/discovery.hpp"
 #include "remote/listener.hpp"
+#include "storage/capio_crypto_file.hpp"
 #include "utils/common.hpp"
 #include "utils/thread_manager.hpp"
 
@@ -57,6 +58,9 @@ inline void sig_term_handler(int signum, siginfo_t *info, void *ptr) {
     if (!ClientRequestManager::stop(std::chrono::seconds(5))) {
         CALF_PRINT_COLOR(CALF_CLI_LEVEL_WARNING, "a request is still being handled");
     }
+    cryptoDecryptionMonitor().stop();
+    cryptoEncryptionMonitor().stop();
+
     // No thread starts any more, and the tasks (the closes being counted) finish: the waiters are
     // only logged, as what they wait for may never come
     if (!thread_manager().stop(std::chrono::seconds(10))) {

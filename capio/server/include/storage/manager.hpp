@@ -1,6 +1,7 @@
 #ifndef CAPIO_STORAGE_MANAGER_HPP
 #define CAPIO_STORAGE_MANAGER_HPP
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -40,7 +41,7 @@ class StorageManager {
      * @brief The core storage map. Stores CapioFile objects, indexed by their
      * absolute file path (as a string).
      */
-    std::unordered_map<std::string, CapioFile> _storage;
+    std::unordered_map<std::string, std::unique_ptr<CapioFile>> _storage;
 
     /**
      * @brief Structure representing a single file descriptor entry for a specific thread.
