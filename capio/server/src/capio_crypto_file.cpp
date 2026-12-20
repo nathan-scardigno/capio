@@ -32,15 +32,8 @@ void CryptoMonitor::_run() {
             }
             job = std::move(_jobs.front());
             _jobs.pop_front();
-            _busy = true;
         }
         job();
-        job = nullptr;
-        {
-            std::lock_guard lock(_mutex);
-            _busy = false;
-        }
-        _cv.notify_all();
     }
 }
 
@@ -58,11 +51,6 @@ void CryptoMonitor::submit(std::function<void()> job) {
         return;
     }
     _cv.notify_all();
-}
-
-void CryptoMonitor::waitIdle() {
-    std::unique_lock lock(_mutex);
-    _cv.wait(lock, [this] { return _jobs.empty() && !_busy; });
 }
 
 void CryptoMonitor::stop() {
@@ -126,47 +114,44 @@ void CapioCryptoFile::loadEncrypted() {
     {
         std::lock_guard lock(_state->mutex);
         _state->reader     = std::move(reader);
-        _state->decrypting = count;
-        _state->failed     = false;
+        _state->decrypting = 1;
         _state->loaded     = true;
-        _state->pending += count;
+        _state->pending += 1;
     }
 
-    for (std::uint64_t i = 0; i < count; i++) {
-        cryptoDecryptionMonitor().submit([this, state = _state, i, block_size, source] {
-            bool cancelled;
+    cryptoDecryptionMonitor().submit([this, state = _state, count, block_size, source] {
+        for (std::uint64_t i = 0; i < count; i++) {
             {
                 std::lock_guard lock(state->mutex);
-                cancelled = state->cancelled;
-            }
-            if (!cancelled) {
-                try {
-                    const off64_t start = static_cast<off64_t>(i) * block_size;
-                    const auto length   = state->reader->blockPlainSize(i);
-                    if (length > 0) {
-                        state->reader->readBlock(
-                            i, reinterpret_cast<std::uint8_t *>(getBuffer() + start));
-                        insertSector(start, start + static_cast<off64_t>(length));
-                    }
-                } catch (const std::exception &exception) {
-                    CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR, "Could not decrypt block %lu of %s: %s",
-                                     static_cast<unsigned long>(i), source.c_str(),
-                                     exception.what());
-                    std::lock_guard lock(state->mutex);
-                    state->failed = true;
+                if (state->cancelled) {
+                    break;
                 }
             }
-            std::lock_guard lock(state->mutex);
-            if (--state->decrypting == 0) {
-                state->reader.reset();
-                if (!state->cancelled && !state->failed) {
-                    setCommitted();
+            try {
+                const off64_t start = static_cast<off64_t>(i) * block_size;
+                const auto length   = state->reader->blockPlainSize(i);
+                if (length > 0) {
+                    state->reader->readBlock(
+                        i, reinterpret_cast<std::uint8_t *>(getBuffer() + start));
+                    insertSector(start, start + static_cast<off64_t>(length));
                 }
+            } catch (const std::exception &exception) {
+                CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR, "Could not decrypt block %lu of %s: %s",
+                                 static_cast<unsigned long>(i), source.c_str(), exception.what());
+                std::lock_guard lock(state->mutex);
+                state->failed = true;
+                break;
             }
-            state->pending--;
-            state->cv.notify_all();
-        });
-    }
+        }
+        std::lock_guard lock(state->mutex);
+        state->decrypting = 0;
+        state->reader.reset();
+        if (!state->cancelled && !state->failed) {
+            setCommitted();
+        }
+        state->pending--;
+        state->cv.notify_all();
+    });
 }
 
 bool CapioCryptoFile::waitLoaded() {

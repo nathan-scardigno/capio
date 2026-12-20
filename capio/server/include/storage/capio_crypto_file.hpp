@@ -19,7 +19,6 @@ class CryptoMonitor {
     std::mutex _mutex;
     std::condition_variable _cv;
     std::deque<std::function<void()>> _jobs;
-    bool _busy = false;
     bool _stop = false;
     std::thread _thread;
 
@@ -33,7 +32,6 @@ class CryptoMonitor {
     CryptoMonitor &operator=(const CryptoMonitor &) = delete;
 
     void submit(std::function<void()> job);
-    void waitIdle();
     void stop();
 };
 

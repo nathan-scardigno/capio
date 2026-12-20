@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <tuple>
@@ -658,12 +659,20 @@ TEST(CapioCryptoFileTest, WritesEncryptedCopy) {
         file.readFromQueue(queue, offset, end - offset);
         file.insertSector(offset, end);
     }
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     EXPECT_TRUE(cryptoIsEncryptedFile(path));
     EXPECT_THROW(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY), CryptoError);
 
     file.dump();
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     ASSERT_TRUE(cryptoIsEncryptedFile(path));
     CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
     EXPECT_EQ(reader.header().block_size, 512U);
@@ -701,7 +710,11 @@ TEST(CapioCryptoFileTest, HolesAndOverwrites) {
     }
 
     file.dump();
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     CryptoFileReader reader(path, CRYPTO_DEVELOPMENT_MASTER_KEY);
     EXPECT_EQ(reader.readAll(), expected);
     std::filesystem::remove_all(dir);
@@ -728,7 +741,11 @@ TEST(CapioCryptoFileTest, SecondDumpPublishesNewData) {
     file.readFromQueue(queue, 0, 600);
     file.insertSector(0, 600);
     file.dump();
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     EXPECT_EQ(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY).header().plain_size, 600U);
 
     file.expandBuffer(1200);
@@ -736,7 +753,11 @@ TEST(CapioCryptoFileTest, SecondDumpPublishesNewData) {
     file.readFromQueue(queue, 600, 600);
     file.insertSector(600, 1200);
     file.dump();
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     EXPECT_EQ(CryptoFileReader(path, CRYPTO_DEVELOPMENT_MASTER_KEY).readAll(), data);
     std::filesystem::remove_all(dir);
 }
@@ -761,7 +782,11 @@ TEST(CapioCryptoFileTest, DeletedBeforeDumpLeavesNothing) {
         file.readFromQueue(queue, 0, 2000);
         file.insertSector(0, 2000);
     }
-    cryptoEncryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoEncryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     EXPECT_TRUE(std::filesystem::is_empty(dir));
     std::filesystem::remove_all(dir);
 }
@@ -785,7 +810,11 @@ TEST(CapioCryptoFileTest, LoadEncrypted) {
     file.setPath(path);
     file.createBuffer(path, true);
     file.loadEncrypted();
-    cryptoDecryptionMonitor().waitIdle();
+    {
+        std::promise<void> idle;
+        cryptoDecryptionMonitor().submit([&idle] { idle.set_value(); });
+        idle.get_future().wait();
+    }
     EXPECT_TRUE(file.isCommitted());
     EXPECT_EQ(file.getSectorEnd(0), 3000);
     EXPECT_EQ(CryptoBytes(file.getBuffer(), file.getBuffer() + data.size()), data);
