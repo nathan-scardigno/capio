@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 #include "calf/StdOutLogger.h"
@@ -131,9 +132,11 @@ void CapioCryptoFile::loadEncrypted() {
                 const off64_t start = static_cast<off64_t>(i) * block_size;
                 const auto length   = state->reader->blockPlainSize(i);
                 if (length > 0) {
-                    state->reader->readBlock(
-                        i, reinterpret_cast<std::uint8_t *>(getBuffer() + start));
-                    insertSector(start, start + static_cast<off64_t>(length));
+                    CryptoBytes plain(length);
+                    state->reader->readBlock(i, plain.data());
+                    CapioFile::read(
+                        std::string_view(reinterpret_cast<const char *>(plain.data()), length),
+                        start);
                 }
             } catch (const std::exception &exception) {
                 CALF_PRINT_COLOR(CALF_CLI_LEVEL_ERROR, "Could not decrypt block %lu of %s: %s",
@@ -169,7 +172,7 @@ CryptoBytes CapioCryptoFile::_copyBlock(const std::uint64_t index, const off64_t
         const off64_t from = std::max(sector_start, block_start);
         const off64_t to   = std::min(sector_end, block_end);
         if (from < to) {
-            std::memcpy(data.data() + (from - block_start), getBuffer() + from, to - from);
+            copyData(from, reinterpret_cast<char *>(data.data() + (from - block_start)), to - from);
         }
     }
     return data;
@@ -214,11 +217,10 @@ void CapioCryptoFile::_submitBlock(const std::uint64_t index, CryptoBytes data,
     });
 }
 
-void CapioCryptoFile::readFromQueue(SPSCQueue &queue, const size_t offset,
-                                    const long int num_bytes) const {
-    START_LOG(gettid(), "call(offset=%zu, num_bytes=%ld)", offset, num_bytes);
-    CapioFile::readFromQueue(queue, offset, num_bytes);
-    if (num_bytes <= 0 || remoteHome()) {
+void CapioCryptoFile::read(SPSCQueue &queue, const off64_t offset, const off64_t nbytes) {
+    START_LOG(gettid(), "call(offset=%ld, nbytes=%ld)", offset, nbytes);
+    CapioFile::read(queue, offset, nbytes);
+    if (nbytes <= 0 || remoteHome()) {
         return;
     }
     {
@@ -226,8 +228,8 @@ void CapioCryptoFile::readFromQueue(SPSCQueue &queue, const size_t offset,
         _state->loaded = false;
     }
 
-    const off64_t start      = static_cast<off64_t>(offset);
-    const off64_t end        = start + num_bytes;
+    const off64_t start      = offset;
+    const off64_t end        = start + nbytes;
     const off64_t block_size = _state->config.block_size;
     const auto target        = fs_root().real(path());
 
@@ -239,8 +241,10 @@ void CapioCryptoFile::readFromQueue(SPSCQueue &queue, const size_t offset,
         }
         _submitted[i] = false;
         if (_blockComplete(i, start, end)) {
-            const auto first = getBuffer() + i * block_size;
-            _submitBlock(i, CryptoBytes(first, first + block_size), target);
+            CryptoBytes data(block_size);
+            copyData(static_cast<off64_t>(i) * block_size, reinterpret_cast<char *>(data.data()),
+                     block_size);
+            _submitBlock(i, std::move(data), target);
             _submitted[i] = true;
         }
     }

@@ -72,7 +72,8 @@ class CapioCryptoFile final : public CapioFile {
 
     void loadEncrypted();
     bool waitLoaded();
-    void readFromQueue(SPSCQueue &queue, size_t offset, long int num_bytes) const override;
+    using CapioFile::read;
+    void read(SPSCQueue &queue, off64_t offset, off64_t nbytes) override;
     void dump() override;
 };
 

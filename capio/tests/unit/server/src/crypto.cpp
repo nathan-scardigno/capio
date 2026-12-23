@@ -656,7 +656,7 @@ TEST(CapioCryptoFileTest, WritesEncryptedCopy) {
             file.expandBuffer(end);
         }
         queue.write(reinterpret_cast<const char *>(data.data() + offset), end - offset);
-        file.readFromQueue(queue, offset, end - offset);
+        file.read(queue, offset, end - offset);
         file.insertSector(offset, end);
     }
     {
@@ -705,7 +705,7 @@ TEST(CapioCryptoFileTest, HolesAndOverwrites) {
         const CryptoBytes chunk(end - offset, value);
         std::fill(expected.begin() + offset, expected.begin() + end, value);
         queue.write(reinterpret_cast<const char *>(chunk.data()), end - offset);
-        file.readFromQueue(queue, offset, end - offset);
+        file.read(queue, offset, end - offset);
         file.insertSector(offset, end);
     }
 
@@ -738,7 +738,7 @@ TEST(CapioCryptoFileTest, SecondDumpPublishesNewData) {
     const CryptoBytes data(1200, 'x');
     file.expandBuffer(600);
     queue.write(reinterpret_cast<const char *>(data.data()), 600);
-    file.readFromQueue(queue, 0, 600);
+    file.read(queue, 0, 600);
     file.insertSector(0, 600);
     file.dump();
     {
@@ -750,7 +750,7 @@ TEST(CapioCryptoFileTest, SecondDumpPublishesNewData) {
 
     file.expandBuffer(1200);
     queue.write(reinterpret_cast<const char *>(data.data()), 600);
-    file.readFromQueue(queue, 600, 600);
+    file.read(queue, 600, 600);
     file.insertSector(600, 1200);
     file.dump();
     {
@@ -779,7 +779,7 @@ TEST(CapioCryptoFileTest, DeletedBeforeDumpLeavesNothing) {
         const CryptoBytes data(2000, 'z');
         file.expandBuffer(2000);
         queue.write(reinterpret_cast<const char *>(data.data()), 2000);
-        file.readFromQueue(queue, 0, 2000);
+        file.read(queue, 0, 2000);
         file.insertSector(0, 2000);
     }
     {
@@ -817,7 +817,9 @@ TEST(CapioCryptoFileTest, LoadEncrypted) {
     }
     EXPECT_TRUE(file.isCommitted());
     EXPECT_EQ(file.getSectorEnd(0), 3000);
-    EXPECT_EQ(CryptoBytes(file.getBuffer(), file.getBuffer() + data.size()), data);
+    CryptoBytes loaded(data.size());
+    file.copyData(0, reinterpret_cast<char *>(loaded.data()), static_cast<off64_t>(data.size()));
+    EXPECT_EQ(loaded, data);
 
     CryptoMasterKey wrong = CRYPTO_DEVELOPMENT_MASTER_KEY;
     wrong[0] ^= 1;
